@@ -116,8 +116,8 @@ flowchart LR
 ### Continuidad
 
 - **Descubrimiento automático:** si la IP de la pantalla cambia, Poké-Hub la vuelve a localizar por mDNS (`poke-display.local`).
-- **Modo autónomo:** tras 90 segundos sin recibir imágenes (12 al arrancar), el dispositivo muestra su propio reloj y actualiza el clima cada 15 minutos.
-- **Despertar y descanso:** la pantalla se enciende al iniciar el servicio y, con firmware 1.5.0 o posterior, se apaga cuando este se detiene de forma ordenada (por ejemplo, al apagar el PC). Un corte de energía no permite enviar esa orden. El Wi-Fi del reloj sigue activo.
+- **Modo autónomo:** tras 90 segundos sin recibir imágenes (12 al arrancar), el dispositivo muestra su propio reloj con el mismo diseño de escena de batalla, paleta y compañeros de día/noche que el modo online, y actualiza el clima cada 15 minutos.
+- **Despertar y descanso:** la pantalla se enciende al iniciar el servicio; cuando el servicio se detiene o no se detecta el PC, la pantalla permanece encendida y pasa al modo autónomo offline. El apagado físico del panel queda exclusivamente bajo control manual desde el panel web o `poke-ctl display off`.
 - **Noche a tu medida:** en el horario que elijas puede reducir el brillo (modo nocturno) y cambiar a Cristal Nocturno (paleta automática). Son dos opciones independientes.
 
 ## Puesta en marcha
@@ -248,7 +248,7 @@ poke-ctl toggle spotify_priority on
 | Microcontrolador | ESP8266 a 160 MHz |
 | Bus de imagen | SPI a 40 MHz |
 | Transferencia | JPEG completo o parcial, por Wi-Fi, directo a RAM |
-| Firmware | PokeDisplay RAM 1.5.0 |
+| Firmware | PokeDisplay RAM 1.6.0 |
 | Controlador | Python, ejecutándose en tu PC |
 | Interfaces | Panel web, CLI `poke-ctl`, API REST |
 | Idioma | Español |

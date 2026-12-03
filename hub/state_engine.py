@@ -992,11 +992,14 @@ class PokeHubEngine:
 
         with self._lock:
             drv = self.driver
-        try:
-            self.set_display_power(False)
-        except Exception:
-            pass
+            ext_drv = self._external_driver
+            display_on = self._display_on
         if isinstance(drv, RawFrameDriver):
+            if not ext_drv and display_on:
+                try:
+                    drv.enter_standby()
+                except Exception:
+                    pass
             drv._close_conn()
 
     # ============================================================
@@ -1495,6 +1498,17 @@ class PokeHubEngine:
             return "pikachu"
         return poke
 
+    def _resolved_offline_clock_species(self, cfg: dict) -> tuple[str, str]:
+        sprites = cfg.get("sprites") or {}
+        override = str(sprites.get("clock") or "").strip().lower()
+        day_poke = str(override or sprites.get("clock_day") or "bulbasaur").strip().lower()
+        night_poke = str(override or sprites.get("clock_night") or "gengar").strip().lower()
+        if day_poke not in OFFLINE_POKEMON_ORDER:
+            day_poke = "bulbasaur"
+        if night_poke not in OFFLINE_POKEMON_ORDER:
+            night_poke = "gengar"
+        return day_poke, night_poke
+
     def _sync_offline_config(self, include_weather: bool = True) -> None:
         now = datetime.now().astimezone()
         with self._lock:
@@ -1512,7 +1526,14 @@ class PokeHubEngine:
                 weather_snapshot = weather_data
 
         pokemon = self._resolved_offline_pokemon(cfg, now)
+        pokemon_day, pokemon_night = self._resolved_offline_clock_species(cfg)
         palette = self._resolved_offline_palette(cfg, now)
+        base_palette = str(cfg.get("palette") or "gbc_classic").strip().lower()
+        if base_palette not in OFFLINE_PALETTE_ORDER:
+            base_palette = "gbc_classic"
+        auto_night_palette = bool(cfg.get("auto_night_palette", False))
+        night_start = int(cfg.get("night_start", 23)) % 24
+        night_end = int(cfg.get("night_end", 7)) % 24
         weather_icon = _resolve_weather_icon(weather_snapshot, now)
 
         drv.sync_offline_config(
@@ -1525,6 +1546,12 @@ class PokeHubEngine:
             pokemon=pokemon,
             palette=palette,
             weather_icon=weather_icon,
+            pokemon_day=pokemon_day,
+            pokemon_night=pokemon_night,
+            base_palette=base_palette,
+            auto_night_palette=auto_night_palette,
+            night_start=night_start,
+            night_end=night_end,
         )
 
     def _in_night_window(self, now: datetime) -> bool:

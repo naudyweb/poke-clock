@@ -176,8 +176,14 @@ class RawFrameDriver(DisplayDriver):
         pokemon: str | None = None,
         palette: str | None = None,
         weather_icon: int | None = None,
+        pokemon_day: str | None = None,
+        pokemon_night: str | None = None,
+        base_palette: str | None = None,
+        auto_night_palette: bool | None = None,
+        night_start: int | None = None,
+        night_end: int | None = None,
     ) -> bool:
-        """Sync city/key/units (+ optional weather snapshot, pokemon, palette, icon) to ESP8266."""
+        """Sync city/key/units (+ optional weather snapshot, pokemon, palette, day/night settings) to ESP8266."""
         query: dict[str, object] = {
             "city": city or "Paracas",
             "key": weatherkey or "",
@@ -205,6 +211,24 @@ class RawFrameDriver(DisplayDriver):
                 query["pal"] = pal_clean
         if weather_icon is not None:
             query["wicon"] = int(weather_icon)
+        if pokemon_day is not None:
+            day_clean = str(pokemon_day).strip().lower()
+            if day_clean:
+                query["poke_day"] = day_clean
+        if pokemon_night is not None:
+            night_clean = str(pokemon_night).strip().lower()
+            if night_clean:
+                query["poke_night"] = night_clean
+        if base_palette is not None:
+            base_pal_clean = str(base_palette).strip().lower()
+            if base_pal_clean:
+                query["base_pal"] = base_pal_clean
+        if auto_night_palette is not None:
+            query["auto_npal"] = 1 if auto_night_palette else 0
+        if night_start is not None:
+            query["nstart"] = int(night_start) % 24
+        if night_end is not None:
+            query["nend"] = int(night_end) % 24
 
         params = urllib.parse.urlencode(query)
         with self._lock:

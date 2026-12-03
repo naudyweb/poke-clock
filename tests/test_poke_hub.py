@@ -225,9 +225,9 @@ class TestPokeHub(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
-    def test_engine_stop_turns_display_off(self) -> None:
+    def test_engine_stop_keeps_display_on(self) -> None:
         self.engine.stop()
-        self.assertFalse(self.driver.display_on)
+        self.assertTrue(self.driver.display_on)
 
     def test_display_power_on_reconciles_stale_hub_state(self) -> None:
         self.driver.display_on = False
@@ -237,7 +237,19 @@ class TestPokeHub(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(self.driver.display_on)
 
-    def test_raw_engine_stop_turns_display_off_instead_of_standby(self) -> None:
+    def test_raw_engine_stop_enters_standby_without_powering_off_display(self) -> None:
+        engine = PokeHubEngine(config_path=self.cfg_path, start_watchers=False)
+        driver = engine.driver
+        calls: list[tuple[str, bool]] = []
+        driver.set_display_power = lambda on: calls.append(("display", on)) or True  # type: ignore[method-assign]
+        driver.get_status = lambda: {"online": True, "display_on": True}  # type: ignore[method-assign]
+        driver.enter_standby = lambda: calls.append(("standby", True)) or True  # type: ignore[method-assign]
+
+        engine.stop()
+
+        self.assertEqual(calls, [("standby", True)])
+
+    def test_raw_engine_stop_respects_manual_display_off(self) -> None:
         engine = PokeHubEngine(config_path=self.cfg_path, start_watchers=False)
         driver = engine.driver
         calls: list[tuple[str, bool]] = []
@@ -245,9 +257,11 @@ class TestPokeHub(unittest.TestCase):
         driver.get_status = lambda: {"online": True, "display_on": False}  # type: ignore[method-assign]
         driver.enter_standby = lambda: calls.append(("standby", True)) or True  # type: ignore[method-assign]
 
+        engine.set_display_power(False)
+        calls.clear()
         engine.stop()
 
-        self.assertEqual(calls, [("display", False)])
+        self.assertEqual(calls, [])
 
     def test_startup_wakes_sleeping_display_immediately(self) -> None:
         self.driver.display_on = False
@@ -689,6 +703,50 @@ class TestPokeHub(unittest.TestCase):
         ok_standby = drv.enter_standby()
         self.assertTrue(ok_standby)
         self.assertEqual(captured, [("GET", "/standby")])
+
+    def test_sync_offline_config_includes_day_night_species_and_auto_palette(self) -> None:
+        drv = RawFrameDriver("127.0.0.1")
+        captured: list[tuple[str, str]] = []
+        drv._request = lambda method, path, **kwargs: (captured.append((method, path)), b'{"ok":true}')[1]  # type: ignore[method-assign]
+
+        engine = PokeHubEngine(driver=drv, config_path=self.cfg_path, start_watchers=False)
+        engine.config["palette"] = "pokedex_red"
+        engine.config["auto_night_palette"] = True
+        engine.config["night_start"] = 22
+        engine.config["night_end"] = 6
+        engine.config["sprites"]["clock_day"] = "bulbasaur"
+        engine.config["sprites"]["clock_night"] = "gengar"
+
+        engine._sync_offline_config(include_weather=False)
+
+        self.assertEqual(len(captured), 1)
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(captured[0][1]).query)
+        self.assertEqual(qs.get("poke_day"), ["bulbasaur"])
+        self.assertEqual(qs.get("poke_night"), ["gengar"])
+        self.assertEqual(qs.get("base_pal"), ["pokedex_red"])
+        self.assertEqual(qs.get("auto_npal"), ["1"])
+        self.assertEqual(qs.get("nstart"), ["22"])
+        self.assertEqual(qs.get("nend"), ["6"])
+
+    def test_generated_firmware_sprites_header_matches_generator(self) -> None:
+        import official_sprites
+        from scripts.gen_firmware_sprites import OUT_PATH, build_header
+
+        expected_header, _ = build_header()
+        actual_header = OUT_PATH.read_text(encoding="utf-8")
+        self.assertEqual(actual_header, expected_header)
+
+        for species in OFFLINE_POKEMON_ORDER:
+            spec = official_sprites.OFFICIAL_SPRITES[species]
+            expected_entry = (
+                f'{{"{species}", 0x'
+            )
+            self.assertIn(expected_entry, actual_header)
+            self.assertIn(f", {spec['w']}, {spec['h']}, {(spec['w'] + 1) // 2}, {spec['scale']},", actual_header)
+
+        for pal_name in ("gbc_classic", "gbc_dark", "gb_green", "pokedex_red"):
+            self.assertIn(f'"{pal_name}"', actual_header)
+        self.assertIn("PIXEL_FONT[PIXEL_FONT_COUNT] PROGMEM", actual_header)
 
     def test_rest_api_preview_etag_304_and_test_desktop(self) -> None:
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.engine))

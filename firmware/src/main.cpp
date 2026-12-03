@@ -1,5 +1,5 @@
 /**
- * PokeDisplay Thin RAM-Stream Firmware v1.5.0 for JUZIPi SD PRO (ESP8266 + ST7789 240x240)
+ * PokeDisplay Thin RAM-Stream Firmware v1.6.0 for JUZIPi SD PRO (ESP8266 + ST7789 240x240)
  *
  * Ultra-lean "Dumb Screen" receiver controlled by Poké-Hub on the PC, with autonomous
  * offline Pokémon GBC clock + OpenWeatherMap weather updates AND persistent EEPROM cache:
@@ -40,7 +40,7 @@
 #endif
 
 static const char* HOSTNAME      = "poke-display";
-static const char* FW_VERSION    = "1.5.0";
+static const char* FW_VERSION    = "1.6.0";
 static const long  TZ_OFFSET_SEC = -5 * 3600; // America/Lima (UTC-5)
 
 static constexpr size_t   MAX_FRAME_BYTES             = 24576;   // 24 KB static RAM buffer
@@ -54,7 +54,8 @@ static constexpr uint32_t EEPROM_SAVE_DEBOUNCE_MS     = 4000;    // 4s debounce 
 static constexpr uint32_t WEATHER_HTTP_TIMEOUT_MS     = 6000;    // 6s OpenWeatherMap connect/read timeout
 static constexpr uint32_t EEPROM_MAGIC_V12            = 0x504B1201;
 static constexpr uint32_t EEPROM_MAGIC_V13            = 0x504B1301;
-static constexpr uint32_t EEPROM_MAGIC                = 0x504B1401;
+static constexpr uint32_t EEPROM_MAGIC_V14            = 0x504B1401;
+static constexpr uint32_t EEPROM_MAGIC                = 0x504B1501;
 
 static const uint32_t WEATHER_BACKOFF_MS[4] = {30000UL, 60000UL, 180000UL, 900000UL};
 
@@ -87,8 +88,7 @@ struct OfflineStateV13 {
     uint32_t checksum;
 };
 
-// Naturally aligned, zero implicit padding bytes
-struct OfflineState {
+struct OfflineStateV14 {
     uint32_t magic;
     char city[40];
     char weatherKey[48];
@@ -111,7 +111,36 @@ struct OfflineState {
     uint32_t checksum;
 };
 
+// Naturally aligned, zero implicit padding bytes
+struct OfflineState {
+    uint32_t magic;
+    char city[40];
+    char weatherKey[48];
+    char trainerName[16];
+    uint8_t celsius;
+    uint8_t hour12;
+    uint8_t brightness;
+    uint8_t rotation;
+    uint8_t weatherValid;
+    uint8_t pokemonIdx;      // Day species (18:59 -> 06:00 uses pokemonNightIdx)
+    int16_t humidity;
+    float tempC;
+    char desc[28];
+    char cityResp[20];
+    char updatedHm[8];
+    uint32_t updatedEpoch;
+    uint8_t paletteIdx;
+    uint8_t weatherIcon;
+    uint8_t pokemonNightIdx;
+    uint8_t autoNightPalette;
+    uint8_t nightStart;
+    uint8_t nightEnd;
+    uint16_t reserved;
+    uint32_t checksum;
+};
+
 static_assert(sizeof(OfflineState) <= EEPROM_SIZE_BYTES, "OfflineState exceeds EEPROM_SIZE_BYTES");
+static_assert(sizeof(OfflineState) == 192, "OfflineState unexpected padding");
 
 static OfflineState offlineState;
 
@@ -144,8 +173,11 @@ static int      lastStandbyMin         = -1;
 static int      lastStandbyMday        = -1;
 static int      lastStandbyMon         = -1;
 static int      lastStandbyWday        = -1;
+static int      lastStandbyYear        = -1;
 static bool     lastStandbyHasTime     = false;
 static bool     lastStandbyWifi        = false;
+static bool     lastStandbyIsNight     = false;
+static uint8_t  lastStandbyPalIdx      = 0;
 static char     lastHubIp[16]          = "";
 
 // Debounced EEPROM save for brightness / rotation
@@ -228,11 +260,15 @@ static void sanitizeOfflineState(OfflineState& st) {
 
     st.celsius = st.celsius ? 1 : 0;
     st.hour12 = st.hour12 ? 1 : 0;
-    if (st.brightness > 100) st.brightness = 95;
+    if (st.brightness == 0 || st.brightness > 100) st.brightness = 95;
     st.rotation = st.rotation & 3;
-    if (st.pokemonIdx >= POKE_SPRITE_COUNT) st.pokemonIdx = 0;
+    if (st.pokemonIdx >= POKE_SPRITE_COUNT) st.pokemonIdx = pokeNameToIndex("bulbasaur");
+    if (st.pokemonNightIdx >= POKE_SPRITE_COUNT) st.pokemonNightIdx = pokeNameToIndex("gengar");
     if (st.paletteIdx >= GBC_PALETTE_COUNT) st.paletteIdx = 0;
     if (st.weatherIcon >= WEATHER_ICON_COUNT) st.weatherIcon = 0;
+    st.autoNightPalette = st.autoNightPalette ? 1 : 0;
+    st.nightStart = st.nightStart % 24;
+    st.nightEnd = st.nightEnd % 24;
     st.reserved = 0;
 
     if (st.weatherValid != 1 || !isfinite(st.tempC) || st.tempC < -90.0f || st.tempC > 90.0f) {
@@ -267,11 +303,55 @@ static void loadOfflineState() {
     OfflineState stored;
     EEPROM.get(0, stored);
 
-    const bool validV14 = (stored.magic == EEPROM_MAGIC &&
+    const uint8_t defaultDayPoke = pokeNameToIndex("bulbasaur");
+    const uint8_t defaultNightPoke = pokeNameToIndex("gengar");
+
+    const bool validV15 = (stored.magic == EEPROM_MAGIC &&
                            stored.checksum == calcStructChecksum(stored));
-    if (validV14) {
+    if (validV15) {
         offlineState = stored;
         sanitizeOfflineState(offlineState);
+    } else if (stored.magic == EEPROM_MAGIC_V14) {
+        OfflineStateV14 oldV14;
+        EEPROM.get(0, oldV14);
+        memset(&offlineState, 0, sizeof(offlineState));
+        if (oldV14.checksum == calcStructChecksum(oldV14)) {
+            copyStrSafe(offlineState.city, sizeof(offlineState.city), oldV14.city);
+            copyStrSafe(offlineState.weatherKey, sizeof(offlineState.weatherKey), oldV14.weatherKey);
+            copyStrSafe(offlineState.trainerName, sizeof(offlineState.trainerName), oldV14.trainerName);
+            offlineState.celsius = oldV14.celsius ? 1 : 0;
+            offlineState.hour12 = oldV14.hour12 ? 1 : 0;
+            offlineState.brightness = oldV14.brightness;
+            offlineState.rotation = oldV14.rotation;
+            offlineState.weatherValid = oldV14.weatherValid;
+            offlineState.pokemonIdx = oldV14.pokemonIdx;
+            offlineState.humidity = oldV14.humidity;
+            offlineState.tempC = oldV14.tempC;
+            copyStrSafe(offlineState.desc, sizeof(offlineState.desc), oldV14.desc);
+            copyStrSafe(offlineState.cityResp, sizeof(offlineState.cityResp), oldV14.cityResp);
+            copyStrSafe(offlineState.updatedHm, sizeof(offlineState.updatedHm), oldV14.updatedHm);
+            offlineState.updatedEpoch = oldV14.updatedEpoch;
+            offlineState.paletteIdx = oldV14.paletteIdx;
+            offlineState.weatherIcon = oldV14.weatherIcon;
+        } else {
+            copyStrSafe(offlineState.city, sizeof(offlineState.city), DEFAULT_WEATHER_CITY);
+            copyStrSafe(offlineState.weatherKey, sizeof(offlineState.weatherKey), DEFAULT_WEATHER_KEY);
+            copyStrSafe(offlineState.trainerName, sizeof(offlineState.trainerName), "POKEGEAR");
+            offlineState.celsius = 1;
+            offlineState.hour12 = 1;
+            offlineState.brightness = 95;
+            offlineState.rotation = 0;
+            offlineState.pokemonIdx = defaultDayPoke;
+            offlineState.paletteIdx = 0;
+            offlineState.weatherIcon = WEATHER_ICON_SUN;
+        }
+        offlineState.pokemonNightIdx = defaultNightPoke;
+        offlineState.autoNightPalette = 0;
+        offlineState.nightStart = 23;
+        offlineState.nightEnd = 7;
+        sanitizeOfflineState(offlineState);
+        EEPROM.put(0, offlineState);
+        EEPROM.commit();
     } else if (stored.magic == EEPROM_MAGIC_V13) {
         OfflineStateV13 oldV13;
         EEPROM.get(0, oldV13);
@@ -300,9 +380,13 @@ static void loadOfflineState() {
             offlineState.brightness = 95;
             offlineState.rotation = 0;
         }
-        offlineState.pokemonIdx = 0;
+        offlineState.pokemonIdx = defaultDayPoke;
+        offlineState.pokemonNightIdx = defaultNightPoke;
         offlineState.paletteIdx = 0;
         offlineState.weatherIcon = WEATHER_ICON_SUN;
+        offlineState.autoNightPalette = 0;
+        offlineState.nightStart = 23;
+        offlineState.nightEnd = 7;
         sanitizeOfflineState(offlineState);
         EEPROM.put(0, offlineState);
         EEPROM.commit();
@@ -317,9 +401,13 @@ static void loadOfflineState() {
         offlineState.hour12 = oldCfg.hour12 ? 1 : 0;
         offlineState.brightness = 95;
         offlineState.rotation = 0;
-        offlineState.pokemonIdx = 0;
+        offlineState.pokemonIdx = defaultDayPoke;
+        offlineState.pokemonNightIdx = defaultNightPoke;
         offlineState.paletteIdx = 0;
         offlineState.weatherIcon = WEATHER_ICON_SUN;
+        offlineState.autoNightPalette = 0;
+        offlineState.nightStart = 23;
+        offlineState.nightEnd = 7;
         sanitizeOfflineState(offlineState);
         EEPROM.put(0, offlineState);
         EEPROM.commit();
@@ -332,9 +420,13 @@ static void loadOfflineState() {
         offlineState.hour12 = 1;
         offlineState.brightness = 95;
         offlineState.rotation = 0;
-        offlineState.pokemonIdx = 0;
+        offlineState.pokemonIdx = defaultDayPoke;
+        offlineState.pokemonNightIdx = defaultNightPoke;
         offlineState.paletteIdx = 0;
         offlineState.weatherIcon = WEATHER_ICON_SUN;
+        offlineState.autoNightPalette = 0;
+        offlineState.nightStart = 23;
+        offlineState.nightEnd = 7;
         sanitizeOfflineState(offlineState);
         EEPROM.put(0, offlineState);
         EEPROM.commit();
@@ -483,7 +575,12 @@ static void sanitizeAsciiUpperTo(char* dst, size_t dstSize, const char* src, siz
                 case 0xAD: case 0x8D: case 0xAC: case 0x8C: case 0xAF: case 0x8F: repl = 'I'; break;
                 case 0xB3: case 0x93: case 0xB2: case 0x92: case 0xB6: case 0x96: repl = 'O'; break;
                 case 0xBA: case 0x9A: case 0xB9: case 0x99: case 0xBC: case 0x9C: repl = 'U'; break;
-                case 0xB1: case 0x91: repl = 'N'; break;
+                case 0xB1: case 0x91:
+                    if (out + 2 <= limit) {
+                        dst[out++] = static_cast<char>(0xC3);
+                        dst[out++] = static_cast<char>(0x91);
+                    }
+                    continue;
                 default: repl = ' '; break;
             }
             if (!(repl == ' ' && out == 0)) {
@@ -753,7 +850,7 @@ static bool fetchOfflineWeather() {
         PSTR("GET /data/2.5/weather?q=%s&appid=%s&units=metric&lang=es HTTP/1.0\r\n"
              "Host: api.openweathermap.org\r\n"
              "Accept-Encoding: identity\r\n"
-             "User-Agent: PokeDisplay/1.4\r\n"
+             "User-Agent: PokeDisplay/1.6\r\n"
              "Connection: close\r\n\r\n"),
         cityEnc, keyEnc);
     if (reqLen <= 0 || (size_t)reqLen >= sizeof(reqBuf)) {
@@ -993,12 +1090,55 @@ static void drawSplash(const char* line1, const char* line2, const char* line3) 
     tft.endWrite();
 }
 
-static void copyTruncatedToWidth(char* dst, size_t dstSize, const char* src, uint8_t font, int16_t maxW) {
-    copyStrSafe(dst, dstSize, src);
-    size_t len = strlen(dst);
-    while (len > 0 && tft.textWidth(dst, font) > maxW) {
-        dst[--len] = '\0';
+static inline constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return (static_cast<uint16_t>(r & 0xF8) << 8) |
+           (static_cast<uint16_t>(g & 0xFC) << 3) |
+           (static_cast<uint16_t>(b) >> 3);
+}
+
+static inline uint16_t blend565(uint16_t bg, uint16_t fg, uint8_t fgPct) {
+    const uint16_t bgPct = 100 - fgPct;
+    const uint16_t br = (bg >> 11) & 0x1F;
+    const uint16_t bgG = (bg >> 5) & 0x3F;
+    const uint16_t bb = bg & 0x1F;
+    const uint16_t fr = (fg >> 11) & 0x1F;
+    const uint16_t fgG = (fg >> 5) & 0x3F;
+    const uint16_t fb = fg & 0x1F;
+    const uint16_t r = (br * bgPct + fr * fgPct + 50) / 100;
+    const uint16_t g = (bgG * bgPct + fgG * fgPct + 50) / 100;
+    const uint16_t b = (bb * bgPct + fb * fgPct + 50) / 100;
+    return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+}
+
+static bool inNightWindow(int hour, uint8_t nightStart, uint8_t nightEnd) {
+    const int ns = nightStart % 24;
+    const int ne = nightEnd % 24;
+    if (ns > ne) {
+        return (hour >= ns || hour < ne);
     }
+    return (hour >= ns && hour < ne);
+}
+
+static uint8_t resolveEffectivePaletteIdx(const struct tm* t, bool hasTime) {
+    uint8_t idx = offlineState.paletteIdx % GBC_PALETTE_COUNT;
+    if (offlineState.autoNightPalette && hasTime && t != nullptr) {
+        if (inNightWindow(t->tm_hour, offlineState.nightStart, offlineState.nightEnd)) {
+            return paletteNameToIndex("gbc_dark");
+        }
+    }
+    return idx;
+}
+
+static bool resolveStandbyIsNight(const struct tm* t, bool hasTime) {
+    if (hasTime && t != nullptr) {
+        return (t->tm_hour >= 19 || t->tm_hour < 6);
+    }
+    return isNightTimeNow(offlineWeatherEpoch, nullptr);
+}
+
+static uint8_t resolveActiveStandbyPokemon(bool isNight) {
+    const uint8_t idx = isNight ? offlineState.pokemonNightIdx : offlineState.pokemonIdx;
+    return idx % POKE_SPRITE_COUNT;
 }
 
 static void formatErrFriendly(char* dst, size_t dstSize, const char* err) {
@@ -1008,18 +1148,37 @@ static void formatErrFriendly(char* dst, size_t dstSize, const char* err) {
     }
 }
 
-static void formatDateLine(const struct tm* t, bool hasTime, char* out, size_t outSize) {
+static void formatDateLine(const struct tm* t, bool hasTime, bool wifiOnline, char* out, size_t outSize) {
     if (hasTime && t != nullptr) {
-        snprintf(out, outSize, "%s %02d %s",
-                 DAYS_ES[t->tm_wday % 7], t->tm_mday, MONTHS_ES[t->tm_mon % 12]);
+        snprintf(out, outSize, "%s %02d %s %04d",
+                 DAYS_ES[t->tm_wday % 7], t->tm_mday, MONTHS_ES[t->tm_mon % 12], t->tm_year + 1900);
     } else {
-        copyStrSafe(out, outSize, "MODO OFFLINE");
+        copyStrSafe(out, outSize, wifiOnline ? "MODO OFFLINE" : "SIN WIFI");
     }
 }
 
-static void drawStandbyClockInterior(const struct tm* t, bool hasTime, const GbcPalette565& pal) {
-    tft.fillRect(12, 92, 216, 64, pal.card);
-    tft.setTextSize(1);
+static void drawPixelCloud565(int16_t x, int16_t y, uint16_t mainCol, uint16_t shadeCol) {
+    tft.fillRect(x + 6, y, 16, 4, mainCol);
+    tft.fillRect(x + 2, y + 4, 26, 4, mainCol);
+    tft.fillRect(x, y + 8, 30, 4, shadeCol);
+}
+
+static void drawTwinkle565(int16_t x, int16_t y, uint16_t color, bool alt) {
+    if (alt) {
+        tft.fillRect(x + 2, y, 2, 6, color);
+        tft.fillRect(x, y + 2, 6, 2, color);
+    } else {
+        tft.fillRect(x + 2, y + 2, 2, 2, color);
+    }
+}
+
+static void drawStandbyClockInterior(
+    const struct tm* t,
+    bool hasTime,
+    const GbcPalette565& pal,
+    uint16_t badgeBg
+) {
+    tft.fillRect(12, 120, 216, 48, pal.card);
 
     if (hasTime && t != nullptr) {
         char timeBuf[16];
@@ -1027,178 +1186,270 @@ static void drawStandbyClockInterior(const struct tm* t, bool hasTime, const Gbc
             int h12 = t->tm_hour % 12;
             if (h12 == 0) h12 = 12;
             snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", h12, t->tm_min);
-            tft.setTextDatum(MC_DATUM);
-            tft.setTextColor(pal.ink, pal.card);
-            tft.drawString(timeBuf, 102, 126, 6);
+            drawPixelText(tft, timeBuf, 18, 126, 6, pal.ink, PIXEL_ALIGN_LEFT, 1, true, pal.card_shadow, 2);
 
-            tft.fillRect(180, 126, 38, 20, pal.border);
-            tft.fillRect(182, 128, 34, 16, pal.blue);
-            tft.setTextColor(pal.card, pal.blue);
-            tft.drawString(t->tm_hour >= 12 ? "PM" : "AM", 199, 136, 2);
+            tft.fillRect(184, 136, 38, 22, pal.border);
+            tft.fillRect(186, 138, 34, 18, badgeBg);
+            drawPixelText(tft, t->tm_hour >= 12 ? "PM" : "AM", 203, 141, 2, rgb565(0xFF, 0xFF, 0xFF), PIXEL_ALIGN_CENTER);
         } else {
             snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", t->tm_hour, t->tm_min);
-            tft.setTextDatum(MC_DATUM);
-            tft.setTextColor(pal.ink, pal.card);
-            tft.drawString(timeBuf, 120, 126, 6);
+            drawPixelText(tft, timeBuf, 40, 126, 6, pal.ink, PIXEL_ALIGN_LEFT, 1, true, pal.card_shadow, 2);
         }
     } else {
-        tft.setTextDatum(MC_DATUM);
-        tft.setTextColor(pal.muted, pal.card);
-        tft.drawString("--:--", 120, 126, 6);
+        drawPixelText(tft, "--:--", 40, 126, 6, pal.muted, PIXEL_ALIGN_LEFT, 1, true, pal.card_shadow, 2);
+    }
+}
+
+static void drawExpBarProgress(const struct tm* t, bool hasTime, const GbcPalette565& pal, uint16_t accent) {
+    const float minPct = (hasTime && t != nullptr) ? (static_cast<float>(t->tm_min) * 100.0f / 59.0f) : 0.0f;
+    const int16_t barW = 102;
+    int16_t fillW = static_cast<int16_t>(roundf((minPct / 100.0f) * static_cast<float>(barW)));
+    if (fillW < 0) fillW = 0;
+    if (fillW > barW - 2) fillW = barW - 2;
+    tft.fillRect(33, 91, barW - 2, 2, pal.bar_empty);
+    if (fillW > 0) {
+        tft.fillRect(33, 91, fillW, 2, accent);
     }
 }
 
 static void drawStandbyClock(const struct tm* t, bool hasTime, bool wifiOnline, bool partialTimeOnly = false) {
-    const uint8_t pokeIdx = offlineState.pokemonIdx % POKE_SPRITE_COUNT;
-    const uint8_t palIdx = offlineState.paletteIdx % GBC_PALETTE_COUNT;
-    const GbcPalette565& pal = GBC_PALETTES[palIdx];
-    const PokeSprite565& poke = POKE_SPRITES[pokeIdx];
+    const bool isNight = resolveStandbyIsNight(t, hasTime);
+    const uint8_t effPalIdx = resolveEffectivePaletteIdx(t, hasTime);
+    const uint8_t pokeIdx = resolveActiveStandbyPokemon(isNight);
+    const GbcPalette565& pal = GBC_PALETTES[effPalIdx];
+
+    const uint16_t badgeBg = isNight ? rgb565(0x48, 0x38, 0x80) : rgb565(0x24, 0x94, 0x40);
+    const char* badgeTxt = isNight ? "NOCHE" : "DIA";
+    const int16_t badgeW = isNight ? 66 : 46;
+    const uint16_t accent = isNight ? rgb565(0x78, 0x58, 0xA8) : rgb565(0x24, 0x94, 0x40);
 
     tft.startWrite();
     tft.setTextSize(1);
 
     if (!partialTimeOnly) {
-        // Full authentic GBC Pokémon stage render
-        tft.fillScreen(pal.bg);
-        tft.fillRect(0, 0, 240, 6, poke.accent);
+        const uint8_t gbIdx = paletteNameToIndex("gb_green");
+        const uint8_t darkIdx = paletteNameToIndex("gbc_dark");
+        const uint8_t pokedexIdx = paletteNameToIndex("pokedex_red");
+        const bool isGb = (effPalIdx == gbIdx);
+        const bool isDark = (effPalIdx == darkIdx) || (isNight && !isGb);
+        const bool isPokedex = (effPalIdx == pokedexIdx);
 
-        // Subtle 2x2 checkerboard horizon dither at y=76
-        for (int16_t dx = 0; dx < 240; dx += 4) {
-            tft.fillRect(dx, 76, 2, 2, pal.dither);
-            tft.fillRect(dx + 2, 78, 2, 2, pal.dither);
+        uint16_t skyT, skyM, skyB, hillD, hillL, grT, grB, padT, padM, padH, padB;
+        if (isDark) {
+            skyT = rgb565(0x0C, 0x14, 0x2C);
+            skyM = rgb565(0x16, 0x22, 0x48);
+            skyB = rgb565(0x22, 0x34, 0x68);
+            hillD = rgb565(0x0E, 0x1C, 0x36);
+            hillL = rgb565(0x18, 0x2C, 0x52);
+            grT = rgb565(0x1E, 0x36, 0x5C);
+            grB = rgb565(0x16, 0x28, 0x48);
+            padT = rgb565(0x2C, 0x4C, 0x7E);
+            padM = rgb565(0x3E, 0x66, 0xA2);
+            padH = rgb565(0x56, 0x82, 0xC0);
+            padB = rgb565(0x16, 0x26, 0x44);
+        } else {
+            skyT = pal.sky_top;
+            skyM = pal.sky_mid;
+            skyB = pal.sky_bot;
+            hillD = pal.hill_dark;
+            hillL = pal.hill_light;
+            grT = pal.grass_top;
+            grB = pal.grass_bot;
+            padT = pal.pad_top;
+            padM = pal.pad_mid;
+            padH = pal.pad_hi;
+            padB = pal.pad_bot;
         }
 
-        // Top-right zone (x=156..232, y=10..78): Oval GBC battle pad + 54x54 Pokémon sprite
-        const int16_t padCx = 194;
-        const int16_t padY = 62;
-        tft.fillRect(padCx - 26, padY,      52, 2, pal.pad_top);
-        tft.fillRect(padCx - 34, padY + 2,  68, 2, pal.pad_mid);
-        tft.fillRect(padCx - 38, padY + 4,  76, 6, pal.pad_mid);
-        tft.fillRect(padCx - 20, padY + 5,  40, 3, pal.pad_top);
-        tft.fillRect(padCx - 34, padY + 10, 68, 3, pal.pad_top);
-        tft.fillRect(padCx - 26, padY + 13, 52, 3, pal.pad_bot);
-        drawPokeSprite565(tft, pokeIdx, 166, 16, 3);
+        // 1. Battle arena backdrop (y=0..111) + lower Pokégear deck background (y=112..240)
+        tft.fillRect(0, 112, 240, 128, pal.deck_bg);
+        tft.fillRect(0, 0, 240, 26, skyT);
+        tft.fillRect(0, 26, 240, 26, skyM);
+        tft.fillRect(0, 52, 240, 24, skyB);
 
-        // Top-left zone (x=10..152, y=12..74): Trainer name + status badge
-        const char* badgeTxt = !wifiOnline ? "SIN WIFI" : (!hasTime ? "SIN NTP" : "PC OFF");
-        const uint16_t badgeCol = !wifiOnline ? pal.red : (!hasTime ? pal.muted : pal.blue);
-        const int16_t badgeW = (int16_t)tft.textWidth(badgeTxt, 1) + 8;
-        const int16_t badgeX = 152 - badgeW;
-        tft.drawRect(badgeX, 15, badgeW, 14, badgeCol);
-        tft.setTextDatum(MC_DATUM);
-        tft.setTextColor(badgeCol, pal.bg);
-        tft.drawString(badgeTxt, badgeX + badgeW / 2, 22, 1);
+        if (isDark) {
+            static const int16_t starCoords[6][2] = {
+                {148, 10}, {174, 20}, {210, 8}, {228, 24}, {158, 38}, {222, 44}
+            };
+            const uint16_t starGold = rgb565(0xFF, 0xF4, 0x98);
+            const uint16_t starBlue = rgb565(0x98, 0xB8, 0xF8);
+            for (uint8_t i = 0; i < 6; ++i) {
+                drawTwinkle565(starCoords[i][0], starCoords[i][1], (i % 2 == 0) ? starGold : starBlue, (i % 3) == 0);
+            }
+            drawWeatherIcon565(tft, WEATHER_ICON_MOON, 214, 10, 2);
+        } else if (!isGb) {
+            const uint16_t cMain = rgb565(0xFF, 0xFF, 0xFF);
+            const uint16_t cShade = rgb565(0xD4, 0xEC, 0xFF);
+            drawPixelCloud565(148, 10, cMain, cShade);
+            drawPixelCloud565(202, 20, cMain, cShade);
+        }
 
-        char trainerBuf[16];
-        copyTruncatedToWidth(trainerBuf, sizeof(trainerBuf), offlineState.trainerName, 2, badgeX - 14);
-        tft.setTextDatum(ML_DATUM);
-        tft.setTextColor(pal.ink, pal.bg);
-        tft.drawString(trainerBuf, 10, 22, 2);
+        // Rolling hills, meadow & horizon divider
+        tft.fillRect(0, 72, 240, 10, hillL);
+        tft.fillRect(140, 68, 36, 6, hillL);
+        tft.fillRect(192, 66, 48, 8, hillL);
+        tft.fillRect(0, 78, 240, 4, hillD);
+        tft.fillRect(0, 82, 240, 16, grT);
+        tft.fillRect(0, 98, 240, 12, grB);
+        tft.fillRect(0, 110, 240, 2, pal.border);
 
-        // Top-left line 2 (y=42): 14x14 mini weather icon + temp + humidity (or diagnostic)
-        const uint8_t iconIdx = offlineWeatherValid
-                                    ? (offlineWeatherIcon % WEATHER_ICON_COUNT)
-                                    : (wifiOnline ? WEATHER_ICON_CLOUD : WEATHER_ICON_MOON);
-        drawWeatherIcon565(tft, iconIdx, 12, 36, 2);
+        // Elliptical Pokémon battleground platform centered at cx=192
+        const int16_t cx = 192;
+        tft.fillRect(cx - 34, 86, 68, 2, padT);
+        tft.fillRect(cx - 42, 88, 84, 4, padM);
+        tft.fillRect(cx - 46, 92, 92, 10, padH);
+        tft.fillRect(cx - 42, 94, 84, 6, padM);
+        tft.fillRect(cx - 26, 96, 52, 4, padT);
+        tft.fillRect(cx - 42, 102, 84, 3, padT);
+        tft.fillRect(cx - 34, 105, 68, 2, padB);
 
+        // Pokédex bezel LEDs when pokedex_red theme is active
+        if (isPokedex) {
+            tft.fillRect(0, 0, 240, 6, rgb565(0xDC, 0x28, 0x30));
+            tft.fillRect(0, 6, 240, 2, rgb565(0x88, 0x14, 0x1A));
+            tft.fillRect(214, 1, 4, 4, rgb565(0x58, 0xE8, 0xFF));
+            tft.fillRect(222, 1, 4, 4, rgb565(0xF8, 0xE0, 0x38));
+            tft.fillRect(230, 1, 4, 4, rgb565(0x38, 0xE0, 0x60));
+        }
+
+        // 2. Beveled Battle Status Plate (x=6, y=8, w=136, h=88) + blended drop shadow
+        const uint16_t shadowInk = rgb565(0x18, 0x20, 0x28);
+        tft.fillRect(142, 11, 1, 15, blend565(skyT, shadowInk, 35));
+        tft.fillRect(142, 26, 1, 26, blend565(skyM, shadowInk, 35));
+        tft.fillRect(142, 52, 1, 16, blend565(skyB, shadowInk, 35));
+        tft.fillRect(142, 68, 1, 10, blend565(hillL, shadowInk, 35));
+        tft.fillRect(142, 78, 1, 4, blend565(hillD, shadowInk, 35));
+        tft.fillRect(142, 82, 1, 15, blend565(grT, shadowInk, 35));
+        tft.fillRect(9, 96, 134, 1, blend565(grT, shadowInk, 35));
+
+        tft.fillRect(8, 8, 132, 88, pal.border);
+        tft.fillRect(6, 10, 136, 84, pal.border);
+        tft.fillRect(8, 10, 132, 84, pal.plate_bevel);
+        tft.fillRect(10, 12, 128, 78, pal.plate_bg);
+        tft.fillRect(140, 88, 4, 6, pal.border);
+
+        // EXP bar (minute progress)
+        drawPixelText(tft, "EXP", 12, 89, 1, pal.muted);
+        tft.fillRect(32, 90, 102, 4, rgb565(0x20, 0x28, 0x30));
+        drawExpBarProgress(t, hasTime, pal, accent);
+
+        // Pokéball + Trainer name
+        drawPokeball565(tft, 12, 14, 2);
+        char trainerBuf[24];
+        truncatePixelText(trainerBuf, sizeof(trainerBuf),
+                          offlineState.trainerName[0] ? offlineState.trainerName : "POKEGEAR", 98, 2);
+        if (trainerBuf[0] == '\0') copyStrSafe(trainerBuf, sizeof(trainerBuf), "POKEGEAR");
+        drawPixelText(tft, trainerBuf, 32, 16, 2, pal.ink);
+
+        // DIA / NOCHE badge + 3-bar signal strength
+        tft.fillRect(14, 34, badgeW, 16, badgeBg);
+        drawPixelText(tft, badgeTxt, 14 + badgeW / 2, 36, 2, rgb565(0xFF, 0xFF, 0xFF), PIXEL_ALIGN_CENTER);
+
+        const uint16_t sigCol = wifiOnline ? accent : pal.red;
+        tft.fillRect(122, 42, 2, 4, sigCol);
+        tft.fillRect(126, 39, 2, 7, sigCol);
+        tft.fillRect(130, 36, 2, 10, sigCol);
+
+        // Primary HUD stat: temperature (or DD/MM fallback)
+        char hudStat[16];
         if (offlineWeatherValid) {
             float dispTemp = offlineState.celsius ? offlineTempC : (offlineTempC * 9.0f / 5.0f + 32.0f);
-            char tempStr[12];
-            char humStr[8];
-            snprintf(tempStr, sizeof(tempStr), "%d%s", (int)roundf(dispTemp), offlineState.celsius ? "C" : "F");
-            snprintf(humStr, sizeof(humStr), "%d%%", offlineHumidity);
-
-            tft.setTextDatum(ML_DATUM);
-            tft.setTextColor(pal.blue, pal.bg);
-            tft.drawString(tempStr, 30, 43, 2);
-
-            int16_t humX = 30 + (int16_t)tft.textWidth(tempStr, 2) + 6;
-            if (humX + (int16_t)tft.textWidth(humStr, 2) <= 152) {
-                tft.setTextColor(pal.muted, pal.bg);
-                tft.drawString(humStr, humX, 43, 2);
-            }
+            snprintf(hudStat, sizeof(hudStat), "%d\xC2\xB0%s", (int)roundf(dispTemp), offlineState.celsius ? "C" : "F");
+        } else if (hasTime && t != nullptr) {
+            snprintf(hudStat, sizeof(hudStat), "%02d/%02d", t->tm_mday, t->tm_mon + 1);
         } else {
-            char diagBuf[24];
-            if (!wifiOnline) {
-                copyStrSafe(diagBuf, sizeof(diagBuf), "SIN WIFI");
-            } else if (lastWeatherErr[0] != '\0') {
-                formatErrFriendly(diagBuf, sizeof(diagBuf), lastWeatherErr);
-            } else {
-                copyStrSafe(diagBuf, sizeof(diagBuf), "BUSCANDO...");
-            }
-            copyTruncatedToWidth(diagBuf, sizeof(diagBuf), diagBuf, 2, 122);
-            tft.setTextDatum(ML_DATUM);
-            tft.setTextColor(wifiOnline ? pal.muted : pal.red, pal.bg);
-            tft.drawString(diagBuf, 30, 43, 2);
+            copyStrSafe(hudStat, sizeof(hudStat), "--/--");
         }
+        drawPixelText(tft, hudStat, 14, 56, 3, pal.ink, PIXEL_ALIGN_LEFT, 1, true, pal.plate_shadow, 2);
 
-        // Gen-2 tapered L-bracket underline framing top-left HUD
-        tft.fillRect(10, 62, 132, 2, pal.border);
-        tft.fillRect(142, 60, 4, 4, pal.border);
-        tft.fillRect(12, 64, 128, 2, poke.accent);
+        // 3. Official high-resolution Pokémon sprite on battle platform
+        drawOfficialPokemon565(tft, pokeIdx, 192, 100);
 
-        // Central GBC Clock Box (x=10..230, y=86..158)
-        tft.fillRect(10, 86, 220, 72, pal.border);
-        tft.fillRect(12, 88, 216, 68, pal.card);
-        tft.fillRect(12, 88, 216, 4, wifiOnline ? pal.blue : pal.red);
-        drawStandbyClockInterior(t, hasTime, pal);
+        // 4. Central Pokégear Clock Window (x=6, y=114, w=228, h=60)
+        tft.fillRect(8, 114, 224, 60, pal.border);
+        tft.fillRect(6, 116, 228, 56, pal.border);
+        tft.fillRect(8, 116, 224, 56, accent);
+        tft.fillRect(10, 118, 220, 52, pal.border);
+        drawStandbyClockInterior(t, hasTime, pal, badgeBg);
 
-        // Bottom Double-Border GBC Dialogue Box (x=8..232, y=166..232)
-        tft.fillRect(8, 166, 224, 66, pal.border);
-        tft.fillRect(11, 169, 218, 60, pal.bg);
-        tft.fillRect(13, 171, 214, 56, pal.border);
-        tft.fillRect(15, 173, 210, 52, pal.card);
+        // 5. Bottom RPG Dialogue Box (x=6, y=178, w=228, h=58)
+        tft.fillRect(8, 178, 224, 58, pal.border);
+        tft.fillRect(6, 180, 228, 54, pal.border);
+        tft.fillRect(8, 180, 224, 54, pal.frame_trim);
+        tft.fillRect(11, 183, 218, 48, pal.border);
+        tft.fillRect(13, 185, 214, 44, pal.card);
 
-        // Dialogue Line 1 (y=184): Date on left, City (max 11 chars) on right
-        char dateBuf[24];
-        formatDateLine(t, hasTime, dateBuf, sizeof(dateBuf));
-        tft.setTextDatum(ML_DATUM);
-        tft.setTextColor(pal.ink, pal.card);
-        tft.drawString(dateBuf, 22, 184, 2);
+        // Corner ornaments
+        tft.fillRect(8, 180, 5, 5, pal.border);
+        tft.fillRect(9, 181, 2, 2, pal.frame_trim);
+        tft.fillRect(227, 180, 5, 5, pal.border);
+        tft.fillRect(229, 181, 2, 2, pal.frame_trim);
+        tft.fillRect(8, 229, 5, 5, pal.border);
+        tft.fillRect(9, 231, 2, 2, pal.frame_trim);
+        tft.fillRect(227, 229, 5, 5, pal.border);
+        tft.fillRect(229, 231, 2, 2, pal.frame_trim);
 
-        char cityBuf[16];
-        const char* rawCity = (offlineCityResp[0] != '\0') ? offlineCityResp : offlineState.city;
-        sanitizeAsciiUpperTo(cityBuf, sizeof(cityBuf), rawCity, 11);
-        copyTruncatedToWidth(cityBuf, sizeof(cityBuf), cityBuf, 2, 92);
-        tft.setTextDatum(MR_DATUM);
-        tft.setTextColor(pal.blue, pal.card);
-        tft.drawString(cityBuf, 218, 184, 2);
+        // Red RPG cursor triangle
+        tft.fillRect(214, 220, 10, 2, pal.red);
+        tft.fillRect(216, 222, 6, 2, pal.red);
+        tft.fillRect(218, 224, 2, 2, pal.red);
 
-        // Dialogue Line 2 (y=206): Weather description or clear diagnostic
-        char line2[40];
+        // Dialogue Line 1 (y=189): Full date
+        char dateBuf[28];
+        formatDateLine(t, hasTime, wifiOnline, dateBuf, sizeof(dateBuf));
+        drawPixelText(tft, dateBuf, 18, 189, 2, pal.ink);
+
+        // Dialogue Line 2 (y=209): City on left, description / status on right
+        char cityBuf[24];
+        const char* rawCity = (offlineCityResp[0] != '\0') ? offlineCityResp
+                              : (offlineState.city[0] != '\0' ? offlineState.city : "PARACAS");
+        truncatePixelText(cityBuf, sizeof(cityBuf), rawCity, 100, 2);
+        drawPixelText(tft, cityBuf, 18, 209, 2, pal.blue);
+
+        int16_t availCondPx = 174 - pixelTextWidth(cityBuf, 2);
+        if (availCondPx < 68) availCondPx = 68;
+
+        char rightRaw[36] = "";
+        uint16_t rightCol = pal.muted;
         if (offlineWeatherValid) {
-            const char* baseDesc = (offlineDesc[0] != '\0') ? offlineDesc : cityBuf;
-            if (offlineWeatherFromCache && strlen(offlineWeatherUpdatedHm) == 5) {
-                snprintf_P(line2, sizeof(line2), PSTR("%.5s %.27s"), offlineWeatherUpdatedHm, baseDesc);
+            if (offlineDesc[0] != '\0') {
+                copyStrSafe(rightRaw, sizeof(rightRaw), offlineDesc);
             } else {
-                copyStrSafe(line2, sizeof(line2), baseDesc);
+                copyStrSafe(rightRaw, sizeof(rightRaw), hudStat);
             }
         } else if (!wifiOnline) {
-            copyStrSafe(line2, sizeof(line2), "SIN WIFI");
+            copyStrSafe(rightRaw, sizeof(rightRaw), "SIN WIFI");
+            rightCol = pal.red;
         } else if (lastWeatherErr[0] != '\0') {
-            formatErrFriendly(line2, sizeof(line2), lastWeatherErr);
-        } else {
-            copyStrSafe(line2, sizeof(line2), "SINCRONIZANDO...");
+            formatErrFriendly(rightRaw, sizeof(rightRaw), lastWeatherErr);
         }
-        copyTruncatedToWidth(line2, sizeof(line2), line2, 2, 182);
-        tft.setTextDatum(ML_DATUM);
-        tft.setTextColor((!offlineWeatherValid && !wifiOnline) ? pal.red : pal.muted, pal.card);
-        tft.drawString(line2, 22, 206, 2);
 
-        // Red GBC dialogue cursor triangle at (214, 212)
-        tft.fillTriangle(210, 209, 218, 209, 214, 215, pal.red);
+        if (rightRaw[0] != '\0') {
+            char rightBuf[28];
+            truncatePixelText(rightBuf, sizeof(rightBuf), rightRaw, availCondPx, 2);
+            if (rightBuf[0] != '\0') {
+                drawPixelText(tft, rightBuf, 202, 209, 2, rightCol, PIXEL_ALIGN_RIGHT);
+            }
+        }
     } else {
-        // Partial minute update: redraw ONLY clock interior (+ date if day changed)
-        drawStandbyClockInterior(t, hasTime, pal);
+        // Partial minute update: EXP bar + clock interior (+ date/fallback if day changed)
+        drawExpBarProgress(t, hasTime, pal, accent);
+        drawStandbyClockInterior(t, hasTime, pal, badgeBg);
 
         if (hasTime && t != nullptr &&
-            (t->tm_mday != lastStandbyMday || t->tm_mon != lastStandbyMon || t->tm_wday != lastStandbyWday)) {
-            char dateBuf[24];
-            formatDateLine(t, true, dateBuf, sizeof(dateBuf));
-            tft.fillRect(18, 175, 108, 18, pal.card);
-            tft.setTextDatum(ML_DATUM);
-            tft.setTextColor(pal.ink, pal.card);
-            tft.drawString(dateBuf, 22, 184, 2);
+            (t->tm_mday != lastStandbyMday || t->tm_mon != lastStandbyMon ||
+             t->tm_wday != lastStandbyWday || t->tm_year != lastStandbyYear)) {
+            char dateBuf[28];
+            formatDateLine(t, true, wifiOnline, dateBuf, sizeof(dateBuf));
+            tft.fillRect(16, 187, 198, 16, pal.card);
+            drawPixelText(tft, dateBuf, 18, 189, 2, pal.ink);
+
+            if (!offlineWeatherValid) {
+                char hudStat[24];
+                snprintf(hudStat, sizeof(hudStat), "%02d/%02d", t->tm_mday, t->tm_mon + 1);
+                tft.fillRect(14, 54, 120, 24, pal.plate_bg);
+                drawPixelText(tft, hudStat, 14, 56, 3, pal.ink, PIXEL_ALIGN_LEFT, 1, true, pal.plate_shadow, 2);
+            }
         }
     }
 
@@ -1206,7 +1457,10 @@ static void drawStandbyClock(const struct tm* t, bool hasTime, bool wifiOnline, 
         lastStandbyMday = t->tm_mday;
         lastStandbyMon = t->tm_mon;
         lastStandbyWday = t->tm_wday;
+        lastStandbyYear = t->tm_year;
     }
+    lastStandbyIsNight = isNight;
+    lastStandbyPalIdx = effPalIdx;
 
     tft.endWrite();
 }
@@ -1233,7 +1487,7 @@ static void onWifiConnected(bool showReadySplash) {
     if (showReadySplash) {
         char ipBuf[16];
         ipToStr(WiFi.localIP(), ipBuf, sizeof(ipBuf));
-        drawSplash("READY v1.5!", ipBuf, "Waiting for PC");
+        drawSplash("READY v1.6!", ipBuf, "Waiting for PC");
     } else if (standbyActive || wasAp) {
         lastStandbyMin = -1;
         standbyNeedsFullRedraw = true;
@@ -1259,7 +1513,7 @@ static void handleRoot() {
         "a{display:inline-block;padding:10px 14px;background:#181820;color:#fff;text-decoration:none;margin:6px 6px 0 0;font-weight:bold;}"
         "a.hub{background:#24a848;display:block;text-align:center;margin-bottom:10px;}"
         "</style></head><body><div class='box'>"
-        "<h2>POKE-DISPLAY RAM v1.5</h2>"
+        "<h2>POKE-DISPLAY RAM v1.6</h2>"
         "<a class='hub' href='http://pokeclock.local/'>Abrir Panel Poké-Hub (PC)</a>"
     );
     html += F("<p>IP: ");
@@ -1268,8 +1522,10 @@ static void handleRoot() {
     html += wifiOnline ? F("Conectado") : F("Sin Wi-Fi (AP + reconexión)");
     html += F("<br>Modo: ");
     html += standbyActive ? F("Offline Pokémon GBC") : F("Controlado por PC");
-    html += F("<br>Pokémon / Paleta: ");
+    html += F("<br>Pokémon (día/noche) / Paleta: ");
     html += POKE_SPRITES[offlineState.pokemonIdx % POKE_SPRITE_COUNT].name;
+    html += '/';
+    html += POKE_SPRITES[offlineState.pokemonNightIdx % POKE_SPRITE_COUNT].name;
     html += F(" / ");
     html += GBC_PALETTE_NAMES[offlineState.paletteIdx % GBC_PALETTE_COUNT];
     html += F("<br>Clima offline: ");
@@ -1340,8 +1596,18 @@ static void handleStatus() {
     jsonEscapeTo(errEsc, sizeof(errEsc), lastWeatherErr);
     dtostrf(isfinite(offlineTempC) ? offlineTempC : 0.0f, 1, 1, tempStr);
 
-    const char* pokeName = POKE_SPRITES[offlineState.pokemonIdx % POKE_SPRITE_COUNT].name;
-    const char* palName = GBC_PALETTE_NAMES[offlineState.paletteIdx % GBC_PALETTE_COUNT];
+    time_t tnow = time(nullptr);
+    bool hasTimeNow = (tnow > 1700000000);
+    struct tm tinfoNow;
+    if (hasTimeNow) {
+        localtime_r(&tnow, &tinfoNow);
+    }
+    const bool isNightNow = resolveStandbyIsNight(hasTimeNow ? &tinfoNow : nullptr, hasTimeNow);
+    const uint8_t activePokeIdx = resolveActiveStandbyPokemon(isNightNow);
+    const uint8_t effPalIdx = resolveEffectivePaletteIdx(hasTimeNow ? &tinfoNow : nullptr, hasTimeNow);
+
+    const char* pokeName = POKE_SPRITES[activePokeIdx].name;
+    const char* palName = GBC_PALETTE_NAMES[effPalIdx];
     const char* iconName = WEATHER_ICONS[offlineWeatherIcon % WEATHER_ICON_COUNT].name;
 
     char out[896];
@@ -1437,10 +1703,34 @@ static void handleOfflineCfg() {
         nextState.hour12 = (server.arg("h12").toInt() != 0) ? 1 : 0;
     }
     if (server.hasArg("poke") && server.arg("poke").length() > 0) {
-        nextState.pokemonIdx = parsePokeArg(server.arg("poke").c_str());
+        uint8_t pIdx = parsePokeArg(server.arg("poke").c_str());
+        nextState.pokemonIdx = pIdx;
+        nextState.pokemonNightIdx = pIdx;
+    }
+    if (server.hasArg("poke_day") && server.arg("poke_day").length() > 0) {
+        nextState.pokemonIdx = parsePokeArg(server.arg("poke_day").c_str());
+    }
+    if (server.hasArg("poke_night") && server.arg("poke_night").length() > 0) {
+        nextState.pokemonNightIdx = parsePokeArg(server.arg("poke_night").c_str());
     }
     if (server.hasArg("pal") && server.arg("pal").length() > 0) {
         nextState.paletteIdx = parsePaletteArg(server.arg("pal").c_str());
+    }
+    if (server.hasArg("base_pal") && server.arg("base_pal").length() > 0) {
+        nextState.paletteIdx = parsePaletteArg(server.arg("base_pal").c_str());
+    }
+    if (server.hasArg("auto_npal")) {
+        nextState.autoNightPalette = (server.arg("auto_npal").toInt() != 0) ? 1 : 0;
+    }
+    if (server.hasArg("nstart")) {
+        int ns = server.arg("nstart").toInt() % 24;
+        if (ns < 0) ns += 24;
+        nextState.nightStart = static_cast<uint8_t>(ns);
+    }
+    if (server.hasArg("nend")) {
+        int ne = server.arg("nend").toInt() % 24;
+        if (ne < 0) ne += 24;
+        nextState.nightEnd = static_cast<uint8_t>(ne);
     }
     if (server.hasArg("wicon") && server.arg("wicon").length() > 0) {
         wiconProvided = true;
@@ -1556,8 +1846,18 @@ static void handleOfflineWeatherNow() {
     jsonEscapeTo(errEsc, sizeof(errEsc), lastWeatherErr);
     dtostrf(isfinite(offlineTempC) ? offlineTempC : 0.0f, 1, 1, tempStr);
 
-    const char* pokeName = POKE_SPRITES[offlineState.pokemonIdx % POKE_SPRITE_COUNT].name;
-    const char* palName = GBC_PALETTE_NAMES[offlineState.paletteIdx % GBC_PALETTE_COUNT];
+    time_t tnow = time(nullptr);
+    bool hasTimeNow = (tnow > 1700000000);
+    struct tm tinfoNow;
+    if (hasTimeNow) {
+        localtime_r(&tnow, &tinfoNow);
+    }
+    const bool isNightNow = resolveStandbyIsNight(hasTimeNow ? &tinfoNow : nullptr, hasTimeNow);
+    const uint8_t activePokeIdx = resolveActiveStandbyPokemon(isNightNow);
+    const uint8_t effPalIdx = resolveEffectivePaletteIdx(hasTimeNow ? &tinfoNow : nullptr, hasTimeNow);
+
+    const char* pokeName = POKE_SPRITES[activePokeIdx].name;
+    const char* palName = GBC_PALETTE_NAMES[effPalIdx];
     const char* iconName = WEATHER_ICONS[offlineWeatherIcon % WEATHER_ICON_COUNT].name;
 
     char resp[384];
@@ -1583,11 +1883,15 @@ static void handleOfflineWeatherNow() {
 }
 
 static void handleStandby() {
+    if (displaySleeping) {
+        setDisplaySleeping(false);
+        WiFi.setSleepMode(WIFI_NONE_SLEEP);
+    }
     standbyActive = false;
     lastStandbyMin = -1;
     standbyNeedsFullRedraw = true;
     forceStandbyNow = true;
-    server.send(200, "application/json", "{\"ok\":true,\"standby\":true}");
+    server.send(200, "application/json", "{\"ok\":true,\"standby\":true,\"display_on\":true}");
 }
 
 static void handleFrameUpload() {
@@ -1948,9 +2252,13 @@ void loop() {
                 persistWeatherSnapshot();
             }
 
+            const bool curIsNight = resolveStandbyIsNight(&tinfo, true);
+            const uint8_t curPalIdx = resolveEffectivePaletteIdx(&tinfo, true);
             const bool needFull = !standbyActive || standbyNeedsFullRedraw ||
                                   lastStandbyMin < 0 || !lastStandbyHasTime ||
-                                  lastStandbyWifi != wifiOnline;
+                                  lastStandbyWifi != wifiOnline ||
+                                  lastStandbyIsNight != curIsNight ||
+                                  lastStandbyPalIdx != curPalIdx;
             if (needFull) {
                 standbyActive = true;
                 standbyNeedsFullRedraw = false;
@@ -1963,9 +2271,13 @@ void loop() {
                 drawStandbyClock(&tinfo, true, wifiOnline, true);
             }
         } else {
+            const bool curIsNight = resolveStandbyIsNight(nullptr, false);
+            const uint8_t curPalIdx = resolveEffectivePaletteIdx(nullptr, false);
             const bool needFull = !standbyActive || standbyNeedsFullRedraw ||
                                   lastStandbyMin == -1 || lastStandbyHasTime ||
-                                  lastStandbyWifi != wifiOnline;
+                                  lastStandbyWifi != wifiOnline ||
+                                  lastStandbyIsNight != curIsNight ||
+                                  lastStandbyPalIdx != curPalIdx;
             if (needFull) {
                 standbyActive = true;
                 standbyNeedsFullRedraw = false;
