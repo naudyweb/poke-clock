@@ -1263,6 +1263,153 @@ class TestPokeHub(unittest.TestCase):
         self.assertTrue(strip_jpg.startswith(b"\xff\xd8\xff"))
         self.assertLess(len(strip_jpg), 23500)
 
+    def test_gemini_and_claude_official_sprites_and_defaults(self) -> None:
+        import xml.etree.ElementTree as ET
+        import official_sprites
+        from hub.desktop_notify_watcher import VALID_POKEMON
+        from screens import SPRITE_CATALOG, _render_stage_pokemon, build_claude_svg, build_gemini_svg
+
+        # Offline ESP8266 catalog stays untouched (7 firmware species)
+        self.assertEqual(len(OFFLINE_POKEMON_ORDER), 7)
+        self.assertEqual(set(SPRITE_CATALOG.keys()), set(OFFLINE_POKEMON_ORDER))
+
+        expected = {
+            "gemini": "#4285F4",
+            "claude": "#D97757",
+        }
+        for species, accent in expected.items():
+            self.assertIn(species, official_sprites.OFFICIAL_SPRITES)
+            self.assertIn(species, VALID_POKEMON)
+            spec = official_sprites.OFFICIAL_SPRITES[species]
+            self.assertEqual(spec["accent"], accent)
+            self.assertEqual(spec["scale"], 2)
+            self.assertLessEqual(len(spec["palette"]), 15)
+            self.assertEqual(len(spec["frames"]), 6)
+            self.assertEqual(len(set(spec["frames"])), 6)
+            self.assertLessEqual(spec["h"] * spec["scale"], 94)
+
+            for frame_idx in range(6):
+                w, h, sc, runs = official_sprites._get_parsed_runs(species, frame_idx)
+                self.assertGreater(len(runs), 0)
+                for rx, ry, run, col in runs:
+                    self.assertGreaterEqual(rx, 0)
+                    self.assertLessEqual(rx + run, w)
+                    self.assertGreaterEqual(ry, 0)
+                    self.assertLess(ry, h)
+                    self.assertIn(col, spec["palette"])
+
+                for defeated in (False, True):
+                    stage_svg = f"<svg>{_render_stage_pokemon(species, frame_idx, defeated=defeated)}</svg>"
+                    root = ET.fromstring(stage_svg)
+                    rects = root.findall(".//rect")
+                    self.assertTrue(rects)
+                    for r in rects:
+                        x = int(r.attrib["x"])
+                        y = int(r.attrib["y"])
+                        rw = int(r.attrib["width"])
+                        rh = int(r.attrib["height"])
+                        self.assertGreaterEqual(x, 144)
+                        self.assertLessEqual(x + rw, 240)
+                        self.assertGreaterEqual(y, 4)
+                        self.assertLessEqual(y + rh, 110)
+
+        self.assertEqual(DEFAULT_CONFIG["sprites"]["gemini"], "gemini")
+        self.assertEqual(DEFAULT_CONFIG["sprites"]["claude"], "claude")
+
+        # Default sprites of build_gemini_svg and build_claude_svg match "gemini" and "claude"
+        gemini_stats = {
+            "updated_hm": "12:00",
+            "today_total": 1000,
+            "today_in": 400,
+            "today_out": 200,
+            "today_cache": 400,
+            "today_steps": 5,
+            "cache_pct": 40,
+            "week_total": 5000,
+            "out_of_tokens": False,
+            "week_days": [{"date": "2026-12-03", "label": "J", "total": 1000, "is_today": True}],
+        }
+        g_default_svg = build_gemini_svg(gemini_stats, cfg={})
+        g_explicit_svg = build_gemini_svg(gemini_stats, cfg={"sprites": {"gemini": "gemini"}})
+        self.assertEqual(g_default_svg, g_explicit_svg)
+        self.assertIn(official_sprites.render_official_pokemon("gemini", cx=192, feet_y=100, anim_frame=0)[0], g_default_svg)
+
+        claude_stats = {"rate_limits": {}, "quota_source": None}
+        c_default_svg = build_claude_svg(claude_stats, cfg={})
+        c_explicit_svg = build_claude_svg(claude_stats, cfg={"sprites": {"claude": "claude"}})
+        self.assertEqual(c_default_svg, c_explicit_svg)
+        self.assertIn(official_sprites.render_official_pokemon("claude", cx=192, feet_y=100, anim_frame=0)[0], c_default_svg)
+
+        ui_html = (ROOT / "hub" / "ui.html").read_text(encoding="utf-8")
+        self.assertIn("['gemini', 'Gemini', '#4285F4']", ui_html)
+        self.assertIn("['claude', 'Claude', '#D97757']", ui_html)
+
+    def test_gemini_card_5h_7d_layout_and_usage_snapshot(self) -> None:
+        from hub.gemini_usage import read_gemini_usage, write_gemini_usage
+        from screens import build_gemini_svg
+
+        now = datetime(2026, 12, 3, 18, 39).astimezone()
+        now_ts = now.timestamp()
+        snap_path = Path(self.tmp.name) / "gemini-rate-limits.json"
+        write_gemini_usage(
+            {
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 64.0, "resets_at": int(now_ts + 7260)},
+                    "seven_day": {"used_percentage": 20.0, "resets_at": int(now_ts + 5 * 86400)},
+                }
+            },
+            path=snap_path,
+            now=now_ts,
+        )
+        loaded = read_gemini_usage(path=snap_path, now=now_ts + 10)
+        self.assertEqual(loaded["source"], "gemini-rate-limits")
+        self.assertEqual(loaded["rate_limits"]["five_hour"]["used_percentage"], 64.0)
+        self.assertEqual(loaded["rate_limits"]["seven_day"]["used_percentage"], 20.0)
+
+        svg_real = build_gemini_svg(
+            {
+                "updated_hm": "18:39",
+                "quota_source": loaded["source"],
+                "quota_updated_at": loaded["updated_at"],
+                "rate_limits": loaded["rate_limits"],
+            },
+            cfg={},
+            now=now,
+        )
+        for gid in (
+            "gemini-header-title",
+            "gemini-header-status",
+            "gemini-primary-label",
+            "gemini-primary-value",
+            "gemini-weekly-title",
+            "gemini-weekly-value",
+            "gemini-weekly-bar",
+            "gemini-reset-5h-label",
+            "gemini-reset-5h-value",
+            "gemini-reset-7d-label",
+            "gemini-reset-7d-value",
+            "gemini-statusline-hint",
+        ):
+            self.assertIn(f'id="{gid}"', svg_real)
+        self.assertIn("5h 64%, 7d 20%", svg_real)
+
+        svg_local = build_gemini_svg(
+            {
+                "updated_hm": "18:39",
+                "five_hour_total": 4_850_000,
+                "seven_day_total": 21_400_000,
+                "five_hour_reset_at": int(now_ts + 7260),
+                "seven_day_reset_at": int(now_ts + 5 * 86400),
+            },
+            cfg={},
+            now=now,
+        )
+        self.assertIn("5h 4.85M, 7d 21.4M", svg_local)
+        self.assertIn('id="gemini-weekly-bar"', svg_local)
+
+        svg_empty = build_gemini_svg({"updated_hm": "18:39"}, cfg={}, now=now)
+        self.assertIn('id="gemini-weekly-empty"', svg_empty)
+
 
 if __name__ == "__main__":
     unittest.main()

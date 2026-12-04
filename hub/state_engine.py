@@ -29,6 +29,7 @@ from drivers.base import DisplayDriver
 from drivers.raw_frame_driver import RawFrameDriver
 from drivers.stock_driver import StockFirmwareDriver
 from hub.claude_usage import CLAUDE_USAGE_PATH as CLAUDE_RATE_LIMITS_PATH, read_claude_usage
+from hub.gemini_usage import GEMINI_USAGE_PATH as GEMINI_RATE_LIMITS_PATH, read_gemini_usage
 from hub.desktop_notify_watcher import VALID_POKEMON, DesktopNotifyWatcher
 from hub.render_engine import (
     BACKEND_NAME,
@@ -82,8 +83,8 @@ DEFAULT_CONFIG = {
     "sprites": {
         "clock_day": "bulbasaur",
         "clock_night": "gengar",
-        "gemini": "pikachu",
-        "claude": "charmander",
+        "gemini": "gemini",
+        "claude": "claude",
         "spotify": "jigglypuff",
         "weather": "auto",
     },
@@ -297,6 +298,7 @@ def _is_quota_error_text(err_text: str) -> bool:
 def _parse_gemini_file(path: str, local_tz, tz_offset) -> dict:
     conv_id = Path(path).parents[2].name
     by_date: dict = {}
+    events: list[tuple[int, int]] = []
     seen_steps: set[int] = set()
     last_quota_error_ts: float | None = None
     last_quota_error_date = None
@@ -372,6 +374,7 @@ def _parse_gemini_file(path: str, local_tz, tz_offset) -> dict:
 
             d = dt.date()
             step_total = it + ot + ct
+            events.append((int(dt.timestamp()), step_total))
             prev = by_date.get(d)
             if prev is None:
                 by_date[d] = [step_total, it, ot, ct, 1]
@@ -387,6 +390,7 @@ def _parse_gemini_file(path: str, local_tz, tz_offset) -> dict:
         "conv_id": conv_id,
         "tz_offset": tz_offset,
         "by_date": frozen_dates,
+        "events": tuple(events),
         "has_quota_error": last_quota_error_ts is not None,
         "last_quota_error_ts": last_quota_error_ts,
         "last_quota_error_date": last_quota_error_date,
@@ -409,6 +413,12 @@ def collect_gemini_usage() -> dict:
     daily_total: dict = defaultdict(int)
     today_in = today_out = today_cache = today_steps = 0
     today_sessions: set[str] = set()
+    five_hour_cutoff = now_ts - 5 * 3600
+    seven_day_cutoff = now_ts - 7 * 86400
+    five_hour_total = 0
+    seven_day_total = 0
+    oldest_5h_ts: int | None = None
+    oldest_7d_ts: int | None = None
     latest_quota_error_ts: float | None = None
     latest_quota_error_date = None
     latest_quota_reset_at_ts: float | None = None
@@ -478,6 +488,16 @@ def collect_gemini_usage() -> dict:
             today_steps += today_row[4]
             today_sessions.add(buckets["conv_id"])
 
+        for ev_ts, ev_tokens in buckets.get("events", ()):
+            if ev_ts >= seven_day_cutoff:
+                seven_day_total += ev_tokens
+                if oldest_7d_ts is None or ev_ts < oldest_7d_ts:
+                    oldest_7d_ts = ev_ts
+                if ev_ts >= five_hour_cutoff:
+                    five_hour_total += ev_tokens
+                    if oldest_5h_ts is None or ev_ts < oldest_5h_ts:
+                        oldest_5h_ts = ev_ts
+
     any_quota_error = (
         latest_quota_error_ts is not None
         and latest_quota_error_date == today
@@ -518,6 +538,18 @@ def collect_gemini_usage() -> dict:
     else:
         weekly_reset_str = f"{weekly_reset_total_h:02d}:{weekly_reset_m:02d}"
 
+    if any_quota_error and latest_quota_reset_at_ts is not None and latest_quota_reset_at_ts > now_ts:
+        five_hour_reset_at: int | None = int(latest_quota_reset_at_ts)
+    elif oldest_5h_ts is not None:
+        five_hour_reset_at = int(oldest_5h_ts + 5 * 3600)
+    else:
+        five_hour_reset_at = None
+
+    seven_day_reset_at: int | None = (
+        int(oldest_7d_ts + 7 * 86400) if oldest_7d_ts is not None else int(midnight_monday.timestamp())
+    )
+    quota = read_gemini_usage(path=GEMINI_RATE_LIMITS_PATH, now=now_ts)
+
     return {
         "today_date": today.isoformat(),
         "updated_hm": local_now.strftime("%H:%M"),
@@ -529,7 +561,14 @@ def collect_gemini_usage() -> dict:
         "today_sessions": len(today_sessions),
         "cache_pct": cache_pct,
         "week_total": week_total,
+        "five_hour_total": five_hour_total,
+        "five_hour_reset_at": five_hour_reset_at,
+        "seven_day_total": seven_day_total if seven_day_total > 0 else week_total,
+        "seven_day_reset_at": seven_day_reset_at,
         "quota_error": any_quota_error,
+        "quota_source": quota["source"],
+        "quota_updated_at": quota["updated_at"],
+        "rate_limits": quota["rate_limits"],
         "daily_reset": daily_reset_str,
         "weekly_reset": weekly_reset_str,
         "week_days": [
@@ -1657,6 +1696,12 @@ class PokeHubEngine:
                 "spotify": copy.deepcopy(self.spotify_track),
                 "gemini_today": (self.gemini_stats or {}).get("today_total", 0),
                 "gemini_week": (self.gemini_stats or {}).get("week_total", 0),
+                "gemini_5h": (self.gemini_stats or {}).get("five_hour_total", 0),
+                "gemini_quota": {
+                    "source": (self.gemini_stats or {}).get("quota_source"),
+                    "updated_at": (self.gemini_stats or {}).get("quota_updated_at"),
+                    "rate_limits": copy.deepcopy((self.gemini_stats or {}).get("rate_limits", {})),
+                },
                 "claude_today": (self.claude_stats or {}).get("today_total", 0),
                 "claude_week": (self.claude_stats or {}).get("week_total", 0),
                 "claude_quota": {

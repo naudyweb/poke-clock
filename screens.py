@@ -551,91 +551,166 @@ def fmt_tokens(n: int) -> str:
 
 
 # ============================================================
-# 1. GEMINI TOKENS (Pokémon Battle HUD)
+# 1. GEMINI TOKENS / RATE LIMITS (Pokémon Battle HUD)
 # ============================================================
 def build_gemini_svg(stats: dict, cfg: dict | None = None, anim_frame: int = 0, now: datetime | None = None) -> str:
+    """Build a Gemini usage/rate-limit screen matching the Claude 5H/7D Battle HUD layout."""
     if now is None:
         now = datetime.now().astimezone()
     pal = resolve_palette(cfg, now)
     sprites = (cfg or {}).get("sprites") or {}
-    sp_key, accent = _resolve_species(sprites.get("gemini", "pikachu"), "pikachu")
-    out_of_tokens = bool(stats.get("out_of_tokens", False))
+    sp_key, accent = _resolve_species(sprites.get("gemini", "gemini"), "gemini")
+    rate_limits = stats.get("rate_limits") or {}
+    five_hour = rate_limits.get("five_hour")
+    seven_day = rate_limits.get("seven_day")
 
-    today_total_str = fmt_tokens(stats["today_total"])
-    week_total_str = fmt_tokens(stats["week_total"])
-    updated_hm = stats["updated_hm"]
-    daily_reset = stats.get("daily_reset", "--:--")
-    weekly_reset = stats.get("weekly_reset", "--:--")
+    def usage_percent(window: dict | None) -> float | None:
+        value = window.get("used_percentage") if isinstance(window, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+            return None
+        return float(value)
 
-    in_str = fmt_tokens(stats["today_in"])
-    out_str = fmt_tokens(stats["today_out"])
-    cache_str = fmt_tokens(stats["today_cache"])
-    steps = stats["today_steps"]
-    lv_val = min(99, max(1, steps)) if steps > 0 else 1
-    cache_pct = int(stats["cache_pct"])
+    def reset_label_from_ts(stamp: object, fallback: str = "--:--") -> str:
+        if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+            return fallback
+        reset_at = datetime.fromtimestamp(stamp).astimezone()
+        local_today = now.astimezone().date()
+        if reset_at.date() == local_today:
+            return reset_at.strftime("%H:%M")
+        days = max(0, (reset_at.date() - local_today).days)
+        return f"+{days}D {reset_at:%H:%M}"
 
-    hero_scale = 3 if pixel_text_width(today_total_str, 3) <= 118 else 2
-    exp_pct = min(100.0, (stats["today_total"] / max(1, stats["week_total"])) * 100.0) if stats["week_total"] > 0 else 0.0
+    five_pct = usage_percent(five_hour)
+    seven_pct = usage_percent(seven_day)
+    has_official_data = five_pct is not None or seven_pct is not None
 
-    if out_of_tokens:
-        f4 = anim_frame % 4
-        msg_col = "#E83838" if f4 < 3 else pal["muted"]
-        bar_parts_svg = (
-            render_pixel_text("SIN TOKENS!", 120, 134, 2, msg_col, align="center")
-            + render_pixel_text("POKEMON DEBILITADO", 120, 152, 1, pal["muted"], align="center")
+    local_5h_tokens = int(stats.get("five_hour_total", stats.get("today_total", 0)) or 0)
+    local_7d_tokens = int(stats.get("seven_day_total", stats.get("week_total", 0)) or 0)
+    has_local_data = (
+        local_5h_tokens > 0
+        or local_7d_tokens > 0
+        or bool(stats.get("out_of_tokens", False))
+        or bool(stats.get("quota_error", False))
+    )
+
+    limit_5h = int((cfg or {}).get("gemini_5h_limit") or (cfg or {}).get("gemini_daily_limit") or 0)
+    limit_7d = int((cfg or {}).get("gemini_7d_limit") or 0)
+
+    out_of_tokens = bool(stats.get("out_of_tokens", False)) or any(
+        value is not None and value >= 100 for value in (five_pct, seven_pct)
+    )
+
+    if has_official_data:
+        header_status = "REAL" if five_pct is not None and seven_pct is not None else "PARCIAL"
+        five_label = f"{int(five_pct + 0.5)}%" if five_pct is not None else "--%"
+        seven_label = f"{int(seven_pct + 0.5)}%" if seven_pct is not None else "--%"
+        five_bar_pct = five_pct
+        seven_bar_pct = seven_pct
+        five_reset = reset_label_from_ts(
+            five_hour.get("resets_at") if isinstance(five_hour, dict) else None
         )
+        seven_reset = reset_label_from_ts(
+            seven_day.get("resets_at") if isinstance(seven_day, dict) else None
+        )
+        updated_at = stats.get("quota_updated_at")
+        updated_hm = (
+            datetime.fromtimestamp(updated_at).astimezone().strftime("%H:%M")
+            if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool)
+            else str(stats.get("updated_hm") or "--:--")
+        )
+        footer_hint = f"REAL {updated_hm}"
+    elif has_local_data:
+        header_status = "LOCAL"
+        if limit_5h > 0:
+            five_bar_pct = min(100.0, (local_5h_tokens / limit_5h) * 100.0)
+            five_label = f"{int(five_bar_pct + 0.5)}%"
+        else:
+            five_label = fmt_tokens(local_5h_tokens)
+            five_bar_pct = (
+                100.0
+                if out_of_tokens
+                else min(100.0, (local_5h_tokens / max(1, local_7d_tokens)) * 100.0)
+                if local_7d_tokens > 0
+                else 0.0
+            )
+
+        if limit_7d > 0:
+            seven_bar_pct = min(100.0, (local_7d_tokens / limit_7d) * 100.0)
+            seven_label = f"{int(seven_bar_pct + 0.5)}%"
+        else:
+            seven_label = fmt_tokens(local_7d_tokens)
+            seven_bar_pct = 100.0 if (out_of_tokens or local_7d_tokens > 0) else 0.0
+
+        five_reset = reset_label_from_ts(
+            stats.get("five_hour_reset_at"),
+            fallback=str(stats.get("daily_reset") or "--:--"),
+        )
+        seven_reset = reset_label_from_ts(
+            stats.get("seven_day_reset_at"),
+            fallback=str(stats.get("weekly_reset") or "--:--"),
+        )
+        updated_hm = str(stats.get("updated_hm") or "--:--")
+        footer_hint = f"LOCAL {updated_hm}" if not out_of_tokens else f"AGOTADO {updated_hm}"
     else:
-        max_day = max((d["total"] for d in stats["week_days"]), default=0)
-        bar_parts: list[str] = []
-        start_x, slot_w, bar_w, base_y, max_h = 18, 29, 18, 156, 20
-        for idx, day in enumerate(stats["week_days"]):
-            bx = start_x + idx * slot_w
-            cx_b = bx + bar_w // 2
-            val = day["total"]
-            h = (max(4, int(round((val / max_day) * max_h))) // 2) * 2 if (max_day > 0 and val > 0) else 2
-            by = base_y - h
-            if day["is_today"]:
-                fill, hi, border, lbl_col = "#F8B800", "#FFF090", pal["border"], pal["ink"]
-            elif val > 0:
-                fill, hi, border, lbl_col = "#3898F8", "#88D0FF", pal["border"], pal["muted"]
-            else:
-                fill, hi, border, lbl_col = pal["bar_empty"], pal["bar_empty"], pal["muted"], pal["muted"]
+        header_status = "SIN DATOS"
+        five_label = "--%"
+        seven_label = "--%"
+        five_bar_pct = None
+        seven_bar_pct = None
+        five_reset = "--:--"
+        seven_reset = "--:--"
+        footer_hint = "SIN ACTIVIDAD RECIENTE"
 
-            if h >= 4:
-                bar_parts.append(
-                    f'<rect x="{bx}" y="{by}" width="{bar_w}" height="{h}" fill="{border}"/>'
-                    f'<rect x="{bx + 2}" y="{by + 2}" width="{bar_w - 4}" height="{max(2, h - 4)}" fill="{fill}"/>'
-                    f'<rect x="{bx + 2}" y="{by + 2}" width="{bar_w - 4}" height="2" fill="{hi}"/>'
-                )
-            else:
-                bar_parts.append(f'<rect x="{bx}" y="{by}" width="{bar_w}" height="2" fill="{border}"/>')
-            bar_parts.append(render_pixel_text(day["label"], cx_b, 159, 1, lbl_col, align="center"))
-        bar_parts_svg = "".join(bar_parts)
+    hero_value = five_label
+    hero_scale = 3 if pixel_text_width(hero_value, 3) <= 118 else 2
+    seven_fill_w = int(round((seven_bar_pct / 100.0) * 196)) if seven_bar_pct is not None else 0
 
+    bar_parts_svg = (
+        f'<g id="gemini-weekly-bar">'
+        f'<rect x="20" y="144" width="200" height="10" fill="#202830"/>'
+        f'<rect x="22" y="146" width="196" height="6" fill="{pal["bar_empty"]}"/>'
+        f'<rect x="22" y="146" width="{seven_fill_w}" height="6" fill="#4285F4"/>'
+        f'<rect x="22" y="146" width="{seven_fill_w}" height="2" fill="#93C5FD"/>'
+        f'</g>'
+        if seven_bar_pct is not None
+        else f'<g id="gemini-weekly-empty">{render_pixel_text("SIN DATOS", 120, 144, 2, pal["muted"], align="center")}</g>'
+    )
+
+    pokemon_svg = _render_stage_pokemon(sp_key, anim_frame, defeated=out_of_tokens)
+
+    def text_group(group_id: str, svg_text: str) -> str:
+        return f'<g id="{group_id}">{svg_text}</g>'
+
+    source_title = (
+        f"Uso Gemini: 5h {five_label}, 7d {seven_label}."
+        if (has_official_data or has_local_data)
+        else "Sin datos recientes de uso de Gemini."
+    )
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240" shape-rendering="crispEdges">
+  <title>{source_title}</title>
   {_render_battle_scene(pal, anim_frame=anim_frame)}
-  {_render_battle_status_plate(6, 8, 136, 90, pal, exp_pct=exp_pct, exp_color="#38C0F8")}
-  {render_sprite(POKEBALL_SPRITE, POKEBALL_PALETTE, 10, 14, 2)}
-  {render_pixel_text("GEMINI", 28, 16, 2, pal['ink'])}
-  {render_pixel_text("Lv", 122 - pixel_text_width(str(lv_val), 2), 20, 1, pal['blue'])}
-  {render_pixel_text(str(lv_val), 134, 16, 2, pal['blue'], align="right")}
-  {_render_hp_bar(14, 34, 74, cache_pct, pal, label="HP")}
-  {render_pixel_text(f"{cache_pct}%", 134, 34, 2, pal['ink'], align="right")}
-  {render_pixel_text(today_total_str, 14, 52, hero_scale, pal['ink'], shadow=pal['plate_shadow'], shadow_offset=2)}
+  {_render_battle_status_plate(6, 8, 136, 92, pal, exp_pct=seven_bar_pct or 0.0, exp_color=accent)}
+  {render_sprite(POKEBALL_SPRITE, POKEBALL_PALETTE, 12, 13, 2)}
+  {text_group("gemini-header-title", render_pixel_text("GEMINI", 30, 13, 2, pal['ink']))}
+  {text_group("gemini-header-status", render_pixel_text(header_status, 30, 28, 1, pal['blue']))}
 
-  {_render_stage_pokemon(sp_key, anim_frame, defeated=out_of_tokens)}
+  <g id="gemini-pokemon">{pokemon_svg}</g>
 
-  {_render_poke_window(6, 114, 228, 58, pal, accent=accent)}
-  {render_pixel_text("EXP 7D", 16, 122, 2, pal['blue'])}
-  {render_pixel_text(week_total_str, 224, 122, 2, pal['ink'], align="right")}
+  {text_group("gemini-primary-label", render_pixel_text("USO 5H", 16, 38, 2, pal['muted']))}
+  {text_group("gemini-primary-value", render_pixel_text(hero_value, 16, 53, hero_scale, pal['ink'], shadow=pal['plate_shadow'], shadow_offset=2))}
+  {_render_hp_bar(14, 75, 120, five_bar_pct, pal, label="5H", invert_danger=True)}
+
+  {_render_poke_window(6, 114, 228, 52, pal, accent=accent)}
+  {text_group("gemini-weekly-title", render_pixel_text("USO 7D", 16, 122, 2, pal['blue']))}
+  {text_group("gemini-weekly-value", render_pixel_text(seven_label, 224, 122, 2, pal['ink'], align="right"))}
   {bar_parts_svg}
 
-  {_render_dialogue_box_themed(6, 175, 228, 61, pal)}
-  {render_pixel_text(f"IN:{in_str}", 18, 185, 2, pal['ink']) if not out_of_tokens else render_pixel_text(f"D:{daily_reset}", 18, 185, 2, pal['ink'])}
-  {render_pixel_text(f"OUT:{out_str}", 220, 185, 2, pal['ink'], align="right") if not out_of_tokens else render_pixel_text(f"W:{weekly_reset}", 220, 185, 2, pal['ink'], align="right")}
-  {render_pixel_text(f"CCH:{cache_str}" if not out_of_tokens else "CUOTA AGOTADA", 18, 203, 2, pal['blue'])}
-  {render_pixel_text(updated_hm, 202, 203, 2, pal['muted'], align="right")}
-  {render_pixel_text(f"RESET D:{daily_reset}  W:{weekly_reset}", 18, 220, 1, pal['muted']) if not out_of_tokens else ""}
+  {_render_dialogue_box_themed(6, 170, 228, 66, pal)}
+  {text_group("gemini-reset-5h-label", render_pixel_text("5H RESET", 18, 181, 2, pal['ink']))}
+  {text_group("gemini-reset-5h-value", render_pixel_text(five_reset, 220, 181, 2, pal['ink'], align="right"))}
+  {text_group("gemini-reset-7d-label", render_pixel_text("7D RESET", 18, 198, 2, pal['ink']))}
+  {text_group("gemini-reset-7d-value", render_pixel_text(seven_reset, 220, 198, 2, pal['ink'], align="right"))}
+  {text_group("gemini-statusline-hint", render_pixel_text(footer_hint, 18, 217, 1, pal['muted']))}
 </svg>
 '''
 
@@ -649,7 +724,7 @@ def build_claude_svg(stats: dict, cfg: dict | None = None, anim_frame: int = 0, 
         now = datetime.now().astimezone()
     pal = resolve_palette(cfg, now)
     sprites = (cfg or {}).get("sprites") or {}
-    sp_key, _ = _resolve_species(sprites.get("claude", "charmander"), "charmander")
+    sp_key, _ = _resolve_species(sprites.get("claude", "claude"), "claude")
     rate_limits = stats.get("rate_limits") or {}
     five_hour = rate_limits.get("five_hour")
     seven_day = rate_limits.get("seven_day")

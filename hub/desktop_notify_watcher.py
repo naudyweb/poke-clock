@@ -39,6 +39,8 @@ VALID_POKEMON = frozenset(
         "gengar",
         "snorlax",
         "jigglypuff",
+        "gemini",
+        "claude",
     }
 )
 
